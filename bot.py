@@ -1,10 +1,7 @@
 import os
 import re
-import random
 import asyncio
-import datetime
 from urllib.parse import quote
-from zoneinfo import ZoneInfo
 
 import aiohttp
 import discord
@@ -16,10 +13,6 @@ TARGET_USER_ID = int(os.environ["TARGET_USER_ID"])
 TRANSLATION = os.environ.get("TRANSLATION", "web")
 DAILY_TARGET = float(os.environ.get("DAILY_TARGET", "70"))
 SHORT_WORDS = int(os.environ.get("SHORT_WORDS", "10"))
-PARTS = max(1, int(os.environ.get("PARTS", "3")))
-WINDOW_START = int(os.environ.get("WINDOW_START", "9"))
-WINDOW_END = int(os.environ.get("WINDOW_END", "21"))
-TZ = ZoneInfo(os.environ.get("TZ_NAME", "America/Chicago"))
 
 BOOKS = [
     ("Genesis", 50), ("Exodus", 40), ("Leviticus", 27), ("Numbers", 36),
@@ -43,10 +36,9 @@ BOOKS = [
 
 MARKER = re.compile(r"next\|(\d+)\|(\d+)\|(\d+)")
 chapter_cache = {}
-scheduler_task = None
-
-intents = discord.Intents.default()
-bot = discord.Client(intents=intents)
+send_lock = asyncio.Lock()
+clicked = set()
+started = False
 
 
 def weight(text):
@@ -70,13 +62,13 @@ async def get_chapter(session, book_idx, chapter):
     raise RuntimeError(f"couldn't fetch {name} {chapter}")
 
 
-async def build_reading(book_idx, chapter, verse, target):
+async def build_reading(book_idx, chapter, verse):
     """Collect verses until the weighted score hits the target.
     Returns (sections, next_position). sections is a list of (label, [(num, text)])."""
     score = 0.0
     sections = []
     async with aiohttp.ClientSession() as session:
-        while score < target:
+        while score < DAILY_TARGET:
             if book_idx >= len(BOOKS):
                 book_idx, chapter, verse = 0, 1, 1  # start over after Revelation
             verses = await get_chapter(session, book_idx, chapter)
@@ -86,7 +78,7 @@ async def build_reading(book_idx, chapter, verse, target):
                     continue
                 picked.append((num, text))
                 score += weight(text)
-                if score >= target:
+                if score >= DAILY_TARGET:
                     break
             if picked:
                 sections.append((f"{BOOKS[book_idx][0]} {chapter}", picked))
@@ -140,6 +132,39 @@ def chunk(text, limit=1900):
     return parts
 
 
+class LearnedView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Okay, I learned it", style=discord.ButtonStyle.success, custom_id="learned")
+    async def learned(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != TARGET_USER_ID:
+            await interaction.response.send_message("This one isn't for you.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        async with send_lock:
+            if interaction.message.id in clicked:
+                return
+            try:
+                dm = await get_dm()
+                await send_reading(dm)
+            except Exception as e:
+                print("next reading failed:", e)
+                await interaction.followup.send("Couldn't get the next one, try the button again.", ephemeral=True)
+                return
+            clicked.add(interaction.message.id)
+            await interaction.edit_original_response(view=None)
+
+
+class VerseBot(discord.Client):
+    async def setup_hook(self):
+        self.add_view(LearnedView())
+
+
+intents = discord.Intents.default()
+bot = VerseBot(intents=intents)
+
+
 async def get_dm():
     user = await bot.fetch_user(TARGET_USER_ID)
     return await user.create_dm()
@@ -154,34 +179,21 @@ async def find_position(dm):
     return (0, 1, 1)
 
 
-async def count_sent_today(dm):
-    today = datetime.datetime.now(TZ).date()
-    count = 0
-    async for m in dm.history(limit=100):
-        if m.author.id != bot.user.id:
-            continue
-        if m.created_at.astimezone(TZ).date() < today:
-            break
-        if MARKER.search(m.content):
-            count += 1
-    return count
+async def has_pending(dm):
+    """True if the last reading still has its button, meaning it hasn't been clicked yet."""
+    async for m in dm.history(limit=50):
+        if m.author.id == bot.user.id and MARKER.search(m.content):
+            return bool(m.components)
+    return False
 
 
-async def send_part():
-    dm = await get_dm()
-    sent = await count_sent_today(dm)
+async def send_reading(dm):
     book_idx, chapter, verse = await find_position(dm)
-
-    sections, nxt = await build_reading(book_idx, chapter, verse, DAILY_TARGET / PARTS)
+    sections, nxt = await build_reading(book_idx, chapter, verse)
     label = range_label(sections)
     passage = format_passage(sections)
 
-    if PARTS == 1:
-        title = "# Today's reading"
-    else:
-        title = f"# Today's reading ({min(sent + 1, PARTS)} of {PARTS})"
-    body = f"{title}\n**{label}**\n\n{passage}"
-
+    body = f"# Today's reading\n**{label}**\n\n{passage}"
     pieces = chunk(body)
     marker = f"-# next|{nxt[0]}|{nxt[1]}|{nxt[2]}"
     if len(pieces[-1]) + len(marker) + 2 > 2000:
@@ -189,51 +201,10 @@ async def send_part():
     else:
         pieces[-1] += f"\n\n{marker}"
 
-    for p in pieces:
+    for p in pieces[:-1]:
         await dm.send(p)
+    await dm.send(pieces[-1], view=LearnedView())
     print("sent", label)
-
-
-def day_bounds(now):
-    day0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    return day0 + datetime.timedelta(hours=WINDOW_START), day0 + datetime.timedelta(hours=WINDOW_END)
-
-
-async def sleep_until(t):
-    while True:
-        delta = (t - datetime.datetime.now(TZ)).total_seconds()
-        if delta <= 0:
-            return
-        await asyncio.sleep(min(delta, 3600))
-
-
-async def scheduler():
-    while True:
-        try:
-            now = datetime.datetime.now(TZ)
-            dm = await get_dm()
-            remaining = PARTS - await count_sent_today(dm)
-            start, end = day_bounds(now)
-            lo = max(now + datetime.timedelta(seconds=30), start)
-            if remaining > 0 and lo < end:
-                span = (end - lo).total_seconds()
-                times = sorted(
-                    lo + datetime.timedelta(seconds=random.uniform(0, span))
-                    for _ in range(remaining)
-                )
-                print("today's send times:", [t.strftime("%H:%M") for t in times])
-                for t in times:
-                    await sleep_until(t)
-                    await send_part()
-        except Exception as e:
-            print("scheduler error:", e)
-            await asyncio.sleep(60)
-            continue
-        now = datetime.datetime.now(TZ)
-        next_start = day_bounds(now)[0]
-        if next_start <= now:
-            next_start += datetime.timedelta(days=1)
-        await sleep_until(next_start)
 
 
 async def health_server():
@@ -248,18 +219,25 @@ async def health_server():
 
 @bot.event
 async def on_ready():
-    global scheduler_task
+    global started
     print("logged in as", bot.user)
-    if scheduler_task is None:
-        if os.environ.get("SEND_NOW") == "1":
-            try:
-                await send_part()
-            except Exception as e:
-                print("send now failed:", e)
-        scheduler_task = asyncio.create_task(scheduler())
+    if started:
+        return
+    started = True
+    try:
+        dm = await get_dm()
+        if await has_pending(dm):
+            print("last reading still has its button, not sending a new one")
+        else:
+            await send_reading(dm)
+    except Exception as e:
+        print("startup send failed:", e)
 
 
 async def main():
     await health_server()
     async with bot:
-        await
+        await bot.start(TOKEN)
+
+
+asyncio.run(main())
