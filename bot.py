@@ -1,5 +1,6 @@
 import os
 import re
+import random
 import asyncio
 import datetime
 from urllib.parse import quote
@@ -8,7 +9,6 @@ from zoneinfo import ZoneInfo
 import aiohttp
 import discord
 from aiohttp import web
-from discord.ext import tasks
 
 TOKEN = os.environ["DISCORD_TOKEN"]
 TARGET_USER_ID = int(os.environ["TARGET_USER_ID"])
@@ -16,8 +16,9 @@ TARGET_USER_ID = int(os.environ["TARGET_USER_ID"])
 TRANSLATION = os.environ.get("TRANSLATION", "web")
 DAILY_TARGET = float(os.environ.get("DAILY_TARGET", "70"))
 SHORT_WORDS = int(os.environ.get("SHORT_WORDS", "10"))
-SEND_HOUR = int(os.environ.get("SEND_HOUR", "8"))
-SEND_MINUTE = int(os.environ.get("SEND_MINUTE", "0"))
+PARTS = max(1, int(os.environ.get("PARTS", "3")))
+WINDOW_START = int(os.environ.get("WINDOW_START", "9"))
+WINDOW_END = int(os.environ.get("WINDOW_END", "21"))
 TZ = ZoneInfo(os.environ.get("TZ_NAME", "America/Chicago"))
 
 BOOKS = [
@@ -42,6 +43,7 @@ BOOKS = [
 
 MARKER = re.compile(r"next\|(\d+)\|(\d+)\|(\d+)")
 chapter_cache = {}
+scheduler_task = None
 
 intents = discord.Intents.default()
 bot = discord.Client(intents=intents)
@@ -68,13 +70,13 @@ async def get_chapter(session, book_idx, chapter):
     raise RuntimeError(f"couldn't fetch {name} {chapter}")
 
 
-async def build_reading(book_idx, chapter, verse):
-    """Collect verses until the weighted score hits the daily target.
+async def build_reading(book_idx, chapter, verse, target):
+    """Collect verses until the weighted score hits the target.
     Returns (sections, next_position). sections is a list of (label, [(num, text)])."""
     score = 0.0
     sections = []
     async with aiohttp.ClientSession() as session:
-        while score < DAILY_TARGET:
+        while score < target:
             if book_idx >= len(BOOKS):
                 book_idx, chapter, verse = 0, 1, 1  # start over after Revelation
             verses = await get_chapter(session, book_idx, chapter)
@@ -84,7 +86,7 @@ async def build_reading(book_idx, chapter, verse):
                     continue
                 picked.append((num, text))
                 score += weight(text)
-                if score >= DAILY_TARGET:
+                if score >= target:
                     break
             if picked:
                 sections.append((f"{BOOKS[book_idx][0]} {chapter}", picked))
@@ -138,6 +140,11 @@ def chunk(text, limit=1900):
     return parts
 
 
+async def get_dm():
+    user = await bot.fetch_user(TARGET_USER_ID)
+    return await user.create_dm()
+
+
 async def find_position(dm):
     async for m in dm.history(limit=100):
         if m.author.id == bot.user.id:
@@ -147,16 +154,33 @@ async def find_position(dm):
     return (0, 1, 1)
 
 
-async def send_daily():
-    user = await bot.fetch_user(TARGET_USER_ID)
-    dm = await user.create_dm()
+async def count_sent_today(dm):
+    today = datetime.datetime.now(TZ).date()
+    count = 0
+    async for m in dm.history(limit=100):
+        if m.author.id != bot.user.id:
+            continue
+        if m.created_at.astimezone(TZ).date() < today:
+            break
+        if MARKER.search(m.content):
+            count += 1
+    return count
+
+
+async def send_part():
+    dm = await get_dm()
+    sent = await count_sent_today(dm)
     book_idx, chapter, verse = await find_position(dm)
 
-    sections, nxt = await build_reading(book_idx, chapter, verse)
+    sections, nxt = await build_reading(book_idx, chapter, verse, DAILY_TARGET / PARTS)
     label = range_label(sections)
     passage = format_passage(sections)
 
-    body = f"# Today's reading\n**{label}**\n\n{passage}"
+    if PARTS == 1:
+        title = "# Today's reading"
+    else:
+        title = f"# Today's reading ({min(sent + 1, PARTS)} of {PARTS})"
+    body = f"{title}\n**{label}**\n\n{passage}"
 
     pieces = chunk(body)
     marker = f"-# next|{nxt[0]}|{nxt[1]}|{nxt[2]}"
@@ -170,12 +194,46 @@ async def send_daily():
     print("sent", label)
 
 
-@tasks.loop(time=datetime.time(hour=SEND_HOUR, minute=SEND_MINUTE, tzinfo=TZ))
-async def daily():
-    try:
-        await send_daily()
-    except Exception as e:
-        print("daily failed:", e)
+def day_bounds(now):
+    day0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return day0 + datetime.timedelta(hours=WINDOW_START), day0 + datetime.timedelta(hours=WINDOW_END)
+
+
+async def sleep_until(t):
+    while True:
+        delta = (t - datetime.datetime.now(TZ)).total_seconds()
+        if delta <= 0:
+            return
+        await asyncio.sleep(min(delta, 3600))
+
+
+async def scheduler():
+    while True:
+        try:
+            now = datetime.datetime.now(TZ)
+            dm = await get_dm()
+            remaining = PARTS - await count_sent_today(dm)
+            start, end = day_bounds(now)
+            lo = max(now + datetime.timedelta(seconds=30), start)
+            if remaining > 0 and lo < end:
+                span = (end - lo).total_seconds()
+                times = sorted(
+                    lo + datetime.timedelta(seconds=random.uniform(0, span))
+                    for _ in range(remaining)
+                )
+                print("today's send times:", [t.strftime("%H:%M") for t in times])
+                for t in times:
+                    await sleep_until(t)
+                    await send_part()
+        except Exception as e:
+            print("scheduler error:", e)
+            await asyncio.sleep(60)
+            continue
+        now = datetime.datetime.now(TZ)
+        next_start = day_bounds(now)[0]
+        if next_start <= now:
+            next_start += datetime.timedelta(days=1)
+        await sleep_until(next_start)
 
 
 async def health_server():
@@ -190,17 +248,18 @@ async def health_server():
 
 @bot.event
 async def on_ready():
+    global scheduler_task
     print("logged in as", bot.user)
-    if not daily.is_running():
-        daily.start()
-    if os.environ.get("SEND_NOW") == "1":
-        await send_daily()
+    if scheduler_task is None:
+        if os.environ.get("SEND_NOW") == "1":
+            try:
+                await send_part()
+            except Exception as e:
+                print("send now failed:", e)
+        scheduler_task = asyncio.create_task(scheduler())
 
 
 async def main():
     await health_server()
     async with bot:
-        await bot.start(TOKEN)
-
-
-asyncio.run(main())
+        await
